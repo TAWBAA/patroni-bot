@@ -7,10 +7,10 @@ import time
 # ============ CONFIG ============
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
-CODPILOT_TOKEN = os.environ.get("CODPILOT_TOKEN")
-CODPILOT_SESSION = os.environ.get("CODPILOT_SESSION")
+CODPILOT_EMAIL = os.environ.get("CODPILOT_EMAIL", "ridhalounis01@gmail.com")
+CODPILOT_PASSWORD = os.environ.get("CODPILOT_PASSWORD", "QBP7WlmHp6uH")
+CODPILOT_URL = "https://patroni.codpilot.net"
 ZR_TOKEN = os.environ.get("ZR_TOKEN")
-ZR_TENANT_ID = os.environ.get("ZR_TENANT_ID")
 HEURE_RAPPORT = os.environ.get("HEURE_RAPPORT", "08:00")
 
 PRODUITS_SHEET_ID = "1mDixGF9k9cizc3fJdNMZqmugxWSjWPnA7BDINfzuRNk"
@@ -18,6 +18,10 @@ CHARGES_SHEET_ID = "1mHWleQf1JTD12vfqtXPye2qQQwUjI1Vf7bXI07flZ6w"
 
 ZR_BASE = "https://api.zrexpress.app"
 ZR_VERSION = "v1"
+
+# Token global — يتجدد تلقائياً
+codpilot_token = None
+codpilot_session = None
 
 # ============ TELEGRAM ============
 def send_telegram(message):
@@ -30,6 +34,123 @@ def send_telegram(message):
         }, timeout=10)
     except Exception as e:
         print(f"Telegram error: {e}")
+
+# ============ CODPILOT LOGIN AUTOMATIQUE ============
+def codpilot_login():
+    global codpilot_token, codpilot_session
+    print(f"[{datetime.now()}] CodPilot login...")
+    
+    session = requests.Session()
+    
+    # 1. جيب CSRF token أولاً
+    try:
+        r = session.get(f"{CODPILOT_URL}/login", timeout=15)
+        csrf = None
+        for line in r.text.split("\n"):
+            if "csrf" in line.lower() and "content" in line.lower():
+                import re
+                match = re.search(r'content="([^"]+)"', line)
+                if match:
+                    csrf = match.group(1)
+                    break
+    except Exception as e:
+        print(f"CSRF error: {e}")
+        csrf = None
+
+    # 2. Login
+    try:
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "X-Requested-With": "XMLHttpRequest",
+            "Referer": f"{CODPILOT_URL}/login",
+        }
+        if csrf:
+            headers["X-CSRF-TOKEN"] = csrf
+
+        payload = {
+            "email": CODPILOT_EMAIL,
+            "password": CODPILOT_PASSWORD,
+        }
+
+        r = session.post(
+            f"{CODPILOT_URL}/api/auth/login",
+            json=payload,
+            headers=headers,
+            timeout=15
+        )
+        
+        print(f"Login status: {r.status_code}")
+        
+        if r.status_code == 200:
+            data = r.json()
+            # جيب التوكن من الـ response
+            token = data.get("token", data.get("access_token", data.get("data", {}).get("token")))
+            if token:
+                codpilot_token = token
+                # جيب الـ session من الـ cookies
+                for cookie in session.cookies:
+                    if "session" in cookie.name.lower():
+                        codpilot_session = cookie.value
+                print(f"✅ Login successful! Token: {token[:20]}...")
+                return True
+            else:
+                print(f"No token in response: {data}")
+        else:
+            print(f"Login failed: {r.status_code} — {r.text[:200]}")
+            
+        # جرب endpoint ثاني
+        r2 = session.post(
+            f"{CODPILOT_URL}/login",
+            json=payload,
+            headers=headers,
+            timeout=15
+        )
+        print(f"Login2 status: {r2.status_code} — {r2.text[:200]}")
+        
+    except Exception as e:
+        print(f"Login error: {e}")
+    
+    return False
+
+def get_codpilot_headers():
+    return {
+        "Authorization": f"Bearer {codpilot_token}",
+        "Accept": "application/json",
+        "X-Requested-With": "XMLHttpRequest",
+        "Cookie": f"codpilot_session={codpilot_session}" if codpilot_session else "",
+    }
+
+def get_codpilot_stats():
+    global codpilot_token
+    
+    # إذا ما عندناش token، سجل دخول
+    if not codpilot_token:
+        if not codpilot_login():
+            return None
+    
+    url = f"{CODPILOT_URL}/api/order/sidebar_status_counts"
+    
+    try:
+        r = requests.get(url, headers=get_codpilot_headers(), timeout=15)
+        
+        if r.status_code == 200:
+            return r.json()
+        elif r.status_code in [401, 403]:
+            # Token منتهي — سجل دخول مجدداً
+            print("Token expired, re-logging...")
+            codpilot_token = None
+            if codpilot_login():
+                r2 = requests.get(url, headers=get_codpilot_headers(), timeout=15)
+                if r2.status_code == 200:
+                    return r2.json()
+        
+        print(f"CodPilot stats error: {r.status_code} — {r.text[:100]}")
+        return None
+        
+    except Exception as e:
+        print(f"CodPilot error: {e}")
+        return None
 
 # ============ GOOGLE SHEETS ============
 def read_sheet(sheet_id):
@@ -54,51 +175,6 @@ def parse_price(val):
     except:
         return 0.0
 
-# ============ CODPILOT API ============
-def get_codpilot_stats():
-    url = "https://patroni.codpilot.net/api/order/sidebar_status_counts"
-    headers = {
-        "Authorization": f"Bearer {CODPILOT_TOKEN}",
-        "Accept": "application/json",
-        "X-Requested-With": "XMLHttpRequest",
-        "Cookie": f"codpilot_session={CODPILOT_SESSION}",
-    }
-    try:
-        r = requests.get(url, headers=headers, timeout=15)
-        if r.status_code == 200:
-            return r.json()
-        print(f"CodPilot stats error: {r.status_code}")
-        return None
-    except Exception as e:
-        print(f"CodPilot error: {e}")
-        return None
-
-def get_codpilot_orders_today(status="completed"):
-    """جيب الطلبيات المكتملة اليوم من CodPilot"""
-    url = f"https://patroni.codpilot.net/api/order?status={status}&page=1&size=100"
-    headers = {
-        "Authorization": f"Bearer {CODPILOT_TOKEN}",
-        "Accept": "application/json",
-        "X-Requested-With": "XMLHttpRequest",
-        "Cookie": f"codpilot_session={CODPILOT_SESSION}",
-    }
-    try:
-        r = requests.get(url, headers=headers, timeout=15)
-        if r.status_code == 200:
-            data = r.json()
-            today = date.today().isoformat()
-            orders = data.get("data", data.get("orders", data if isinstance(data, list) else []))
-            today_orders = []
-            for o in orders:
-                updated = o.get("updated_at", o.get("updatedAt", ""))
-                if today in str(updated):
-                    today_orders.append(o)
-            return today_orders, orders
-        return [], []
-    except Exception as e:
-        print(f"CodPilot orders error: {e}")
-        return [], []
-
 # ============ ZREXPRESS API ============
 def get_zr_headers():
     return {
@@ -107,85 +183,35 @@ def get_zr_headers():
         "Accept": "application/json",
     }
 
-def get_zr_stats_today():
-    """جيب إحصائيات ZRExpress اليومية حسب الحالة"""
-    url = f"{ZR_BASE}/api/{ZR_VERSION}/orders/stats"
-    today = date.today().isoformat()
-    
-    try:
-        # جرب endpoint الإحصائيات
-        r = requests.get(url, headers=get_zr_headers(), timeout=15)
-        if r.status_code == 200:
-            return r.json()
-    except:
-        pass
-    
-    # إذا ما شتغلش، نستخدم search
-    return get_zr_parcels_today()
-
 def get_zr_parcels_today():
-    """جيب الطرود اليومية من ZRExpress"""
     url = f"{ZR_BASE}/api/{ZR_VERSION}/orders/search"
     today = date.today().isoformat()
-    
-    payload = {
-        "page": 1,
-        "size": 200,
-        "fromDate": today,
-        "toDate": today,
-    }
+    payload = {"page": 1, "size": 200, "fromDate": today, "toDate": today}
     
     try:
         r = requests.post(url, headers=get_zr_headers(), json=payload, timeout=15)
         if r.status_code == 200:
             data = r.json()
             parcels = data.get("data", data.get("parcels", []))
-            
-            stats = {
-                "livré": 0,
-                "retourné": 0,
-                "en_livraison": 0,
-                "autres": 0,
-                "total": len(parcels),
-                "montant_total": 0,
-                "frais_livraison_total": 0,
-            }
-            
+            stats = {"livré": 0, "retourné": 0, "en_livraison": 0, "total": len(parcels), "frais_livraison_total": 0}
             for p in parcels:
                 state = str(p.get("state", p.get("status", ""))).lower()
-                montant = parse_price(p.get("price", p.get("amount", 0)))
                 frais = parse_price(p.get("deliveryFee", p.get("delivery_fee", 0)))
-                
-                if any(x in state for x in ["livr", "delivered", "7"]):
+                if any(x in state for x in ["livr", "delivered"]):
                     stats["livré"] += 1
-                    stats["montant_total"] += montant
                     stats["frais_livraison_total"] += frais
-                elif any(x in state for x in ["retour", "return", "6"]):
+                elif any(x in state for x in ["retour", "return"]):
                     stats["retourné"] += 1
-                elif any(x in state for x in ["cours", "transit", "dispatch", "4", "5"]):
+                elif any(x in state for x in ["cours", "transit", "dispatch"]):
                     stats["en_livraison"] += 1
-                else:
-                    stats["autres"] += 1
-            
             return stats
+        print(f"ZR error: {r.status_code}")
     except Exception as e:
-        print(f"ZR parcels error: {e}")
-    
-    return None
-
-def get_zr_parcels_stats_by_state():
-    """جيب إحصائيات ZRExpress الكاملة حسب الحالة"""
-    url = f"{ZR_BASE}/api/{ZR_VERSION}/orders/stats/state"
-    try:
-        r = requests.get(url, headers=get_zr_headers(), timeout=15)
-        if r.status_code == 200:
-            return r.json()
-    except Exception as e:
-        print(f"ZR stats error: {e}")
+        print(f"ZR error: {e}")
     return None
 
 # ============ CALCULS ============
-def calculate_charges_journalieres(charges):
+def calculate_charges(charges):
     total_jour = 0
     frais_emballage = 50
     for c in charges:
@@ -199,95 +225,65 @@ def calculate_charges_journalieres(charges):
             frais_emballage = montant
     return total_jour, frais_emballage
 
-# ============ RAPPORT PRINCIPAL ============
+# ============ RAPPORT ============
 def generer_rapport():
     print(f"[{datetime.now()}] Génération du rapport...")
 
-    # جيب البيانات
-    stats_codpilot = get_codpilot_stats()
+    stats_cp = get_codpilot_stats()
     produits = read_sheet(PRODUITS_SHEET_ID)
     charges = read_sheet(CHARGES_SHEET_ID)
     stats_zr = get_zr_parcels_today()
 
-    if not stats_codpilot:
-        send_telegram("⚠️ Erreur CodPilot — vérifiez la connexion")
+    if not stats_cp:
+        send_telegram("⚠️ <b>Erreur CodPilot</b> — Login échoué\nVérifiez les credentials")
         return
 
-    # Stats CodPilot
-    nouvelles = int(stats_codpilot.get("new", 0))
-    en_cours = int(stats_codpilot.get("under_process", 0))
-    confirmees = int(stats_codpilot.get("confirmed", 0))
-    suivi = int(stats_codpilot.get("follow", 0))
-    terminees = int(stats_codpilot.get("completed", 0))
-    annulees = int(stats_codpilot.get("cancelled", 0))
-    total = int(stats_codpilot.get("all", 0))
-
+    nouvelles = int(stats_cp.get("new", 0))
+    en_cours = int(stats_cp.get("under_process", 0))
+    confirmees = int(stats_cp.get("confirmed", 0))
+    suivi = int(stats_cp.get("follow", 0))
+    terminees = int(stats_cp.get("completed", 0))
+    annulees = int(stats_cp.get("cancelled", 0))
+    total = int(stats_cp.get("all", 0))
     total_traitees = confirmees + annulees
     taux_conf = round((confirmees / total_traitees * 100) if total_traitees > 0 else 0, 1)
 
-    # Stats ZRExpress
-    zr_livre = 0
-    zr_retourne = 0
-    zr_en_cours = 0
-    zr_total = 0
-    frais_livraison_total = 0
-    taux_livraison = 0
-
+    zr_livre = zr_retourne = zr_en_cours = zr_total = taux_livraison = 0
     if stats_zr:
         zr_livre = stats_zr.get("livré", 0)
         zr_retourne = stats_zr.get("retourné", 0)
         zr_en_cours = stats_zr.get("en_livraison", 0)
         zr_total = stats_zr.get("total", 0)
-        frais_livraison_total = stats_zr.get("frais_livraison_total", 0)
-        zr_total_final = zr_livre + zr_retourne
-        taux_livraison = round((zr_livre / zr_total_final * 100) if zr_total_final > 0 else 0, 1)
+        zr_tf = zr_livre + zr_retourne
+        taux_livraison = round((zr_livre / zr_tf * 100) if zr_tf > 0 else 0, 1)
 
-    # Charges
-    charges_jour, frais_emballage = calculate_charges_journalieres(charges)
-
-    # Analyse produits
+    charges_jour, frais_emballage = calculate_charges(charges)
     produits_actifs = [p for p in produits if p.get("actif", "oui").lower() == "oui"]
+
     lignes_produits = ""
-    
     for p in produits_actifs:
         nom = p.get("nom_produit", "?")
         prix_achat = parse_price(p.get("prix_achat", 0))
         prix_vente = parse_price(p.get("prix_vente", 0))
-        tarif_moy = 750  # متوسط التوصيل
-        
+        tarif_moy = 750
         marge_brute = prix_vente - prix_achat - tarif_moy - frais_emballage
-        charges_par_cmd = charges_jour / max(zr_livre, 1) if zr_livre > 0 else charges_jour / 10
-        marge_nette = marge_brute - charges_par_cmd
+        charges_cmd = charges_jour / max(zr_livre, 1) if zr_livre > 0 else charges_jour / 10
+        marge_nette = marge_brute - charges_cmd
         roi = round((marge_nette / (prix_achat + tarif_moy) * 100) if (prix_achat + tarif_moy) > 0 else 0, 1)
-
-        if roi >= 150:
-            signal = "🚀 SCALE"
-        elif roi >= 80:
-            signal = "✅ BON"
-        elif roi >= 40:
-            signal = "⚠️ SURVEILLER"
-        else:
-            signal = "❌ STOP"
-
+        signal = "🚀 SCALE" if roi >= 150 else "✅ BON" if roi >= 80 else "⚠️ SURVEILLER" if roi >= 40 else "❌ STOP"
         lignes_produits += f"\n┄┄┄┄┄┄┄┄┄┄┄┄┄┄\n📦 <b>{nom[:35]}</b>\n💰 Vente: {int(prix_vente):,} | Achat: {int(prix_achat):,} DA\n🚚 Livraison moy: {int(tarif_moy):,} DA\n📊 Marge brute: <b>{int(marge_brute):,} DA</b>\n📊 Marge nette: <b>{int(marge_nette):,} DA</b>\n📈 ROI: <b>{roi}%</b> {signal}"
 
-    # Profit total journalier estimé
+    profit_brut = profit_net = 0
     if produits_actifs and zr_livre > 0:
-        marge_moy = sum(
-            parse_price(p.get("prix_vente", 0)) - parse_price(p.get("prix_achat", 0)) - 750 - frais_emballage
-            for p in produits_actifs
-        ) / len(produits_actifs)
+        marge_moy = sum(parse_price(p.get("prix_vente", 0)) - parse_price(p.get("prix_achat", 0)) - 750 - frais_emballage for p in produits_actifs) / len(produits_actifs)
         profit_brut = marge_moy * zr_livre
         profit_net = profit_brut - charges_jour
-    else:
-        profit_net = 0
-        profit_brut = 0
 
     today = datetime.now().strftime("%d/%m/%Y")
-    message = f"""📊 <b>RAPPORT — {today}</b>
+    msg = f"""📊 <b>RAPPORT — {today}</b>
 ━━━━━━━━━━━━━━━━━━━━
 
-📋 <b>CODPILOT — COMMANDES</b>
+📋 <b>CODPILOT</b>
 🆕 Nouvelles: <b>{nouvelles}</b>
 ⏳ En cours: <b>{en_cours}</b>
 ✅ Confirmées: <b>{confirmees}</b>
@@ -297,32 +293,33 @@ def generer_rapport():
 📦 Total: <b>{total}</b>
 🎯 Taux confirmation: <b>{taux_conf}%</b>
 
-🚚 <b>ZREXPRESS — LIVRAISONS</b>
+🚚 <b>ZREXPRESS</b>
 ✅ Livré aujourd'hui: <b>{zr_livre}</b>
 ↩️ Retourné: <b>{zr_retourne}</b>
-🔄 En cours livraison: <b>{zr_en_cours}</b>
-📦 Total ZR: <b>{zr_total}</b>
+🔄 En cours: <b>{zr_en_cours}</b>
 📈 Taux livraison: <b>{taux_livraison}%</b>
 
 💰 <b>FINANCES DU JOUR</b>
-💵 Profit brut estimé: <b>{int(profit_brut):,} DA</b>
+💵 Profit brut: <b>{int(profit_brut):,} DA</b>
 💸 Charges: <b>{int(charges_jour):,} DA</b>
 🟢 Profit net: <b>{int(profit_net):,} DA</b>
 
-🛍️ <b>ANALYSE PRODUITS</b>{lignes_produits}
+🛍️ <b>PRODUITS</b>{lignes_produits}
 
 ━━━━━━━━━━━━━━━━━━━━
 ⏰ {datetime.now().strftime("%H:%M")}"""
 
-    send_telegram(message)
+    send_telegram(msg)
     print(f"[{datetime.now()}] Rapport envoyé ✅")
 
-# ============ MAIN ============
 def run():
     print(f"🚀 Patroni Bot démarré — rapport à {HEURE_RAPPORT}")
-    send_telegram("🤖 <b>Patroni Bot mis à jour!</b>\nZRExpress connecté ✅\nRapport quotidien programmé 💪")
+    codpilot_login()
+    send_telegram("🤖 <b>Patroni Bot — Login automatique activé!</b>\nPlus besoin de renouveler le token 🔄✅")
     generer_rapport()
     schedule.every().day.at(HEURE_RAPPORT).do(generer_rapport)
+    # تجديد Login كل 6 ساعات تلقائياً
+    schedule.every(6).hours.do(codpilot_login)
     while True:
         schedule.run_pending()
         time.sleep(60)
